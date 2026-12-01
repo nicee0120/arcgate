@@ -4,7 +4,7 @@ import * as chains from 'viem/chains'
 import { publicActionsL1, publicActionsL2, walletActionsL1, walletActionsL2, getWithdrawals } from 'viem/op-stack'
 
 // Uygulama adını sadece bu satırdan değiştir.
-const APP_NAME = 'Layerwalk'
+const APP_NAME = 'Waypoint'
 
 const { sepolia } = chains
 const GIWA_EXP = 'https://sepolia-explorer.giwa.io'
@@ -36,6 +36,13 @@ const rh = defineChain({
 const l1 = createPublicClient({ chain: sepolia, transport: http('https://ethereum-sepolia-rpc.publicnode.com') }).extend(publicActionsL1())
 const pg = createPublicClient({ chain: giwa, transport: http('https://sepolia-rpc.giwa.io') }).extend(publicActionsL2())
 const pr = createPublicClient({ chain: rh, transport: http('https://rpc.testnet.chain.robinhood.com') })
+const hyperevm = defineChain({
+  id: 998, name: 'HyperEVM Testnet',
+  nativeCurrency: { name: 'HYPE', symbol: 'HYPE', decimals: 18 },
+  rpcUrls: { default: { http: ['https://rpc.hyperliquid-testnet.xyz/evm'] } },
+  blockExplorers: { default: { name: 'HyperEVMScan', url: 'https://testnet.hyperevmscan.io' } },
+})
+const mk = (chain, url) => createPublicClient({ chain, transport: http(url) })
 const wal = (chain, account) => createWalletClient({ account, chain, transport: custom(window.ethereum) })
 const wL1 = (a) => wal(sepolia, a).extend(walletActionsL1())
 const wL2 = (a) => wal(giwa, a).extend(walletActionsL2())
@@ -44,6 +51,10 @@ const NETS = {
   sepolia: { name: 'Ethereum Sepolia', chain: sepolia, exp: 'https://sepolia.etherscan.io', pub: l1 },
   giwa: { name: 'GIWA Sepolia', chain: giwa, exp: GIWA_EXP, pub: pg, bs: true },
   robinhood: { name: 'Robinhood Chain Testnet', chain: rh, exp: RH_EXP, pub: pr, bs: true },
+  base: { name: 'Base Sepolia', chain: chains.baseSepolia, exp: 'https://sepolia.basescan.org', pub: mk(chains.baseSepolia, 'https://sepolia.base.org') },
+  avalanche: { name: 'Avalanche Fuji', chain: chains.avalancheFuji, exp: 'https://testnet.snowtrace.io', pub: mk(chains.avalancheFuji, 'https://api.avax-test.network/ext/bc/C/rpc'), sym: 'AVAX' },
+  arbitrum: { name: 'Arbitrum Sepolia', chain: chains.arbitrumSepolia, exp: 'https://sepolia.arbiscan.io', pub: mk(chains.arbitrumSepolia, 'https://sepolia-rollup.arbitrum.io/rpc') },
+  hyperevm: { name: 'HyperEVM Testnet', chain: hyperevm, exp: 'https://testnet.hyperevmscan.io', pub: mk(hyperevm, 'https://rpc.hyperliquid-testnet.xyz/evm'), sym: 'HYPE' },
 }
 const L2K = ['giwa', 'robinhood']
 
@@ -101,6 +112,8 @@ const css = `
 @import url('https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&display=swap');
 :root{--ink:#14262b;--tile:#24424a;--cel:#e3eee8;--paper:#f3f8f5;--line:#c4d8cf;--mute:#5d7a72;--acc:#1b6b5f;--bad:#a33a2c}
 *{box-sizing:border-box}
+:root{color-scheme:light}
+select,option{background-color:#fff!important;color:#14262b!important}
 body{margin:0;background:var(--cel);color:var(--ink);font-family:'Schibsted Grotesk',system-ui,sans-serif}
 .roof{height:14px;background:radial-gradient(circle at 14px 0,var(--tile) 13px,transparent 14px) 0 0/28px 14px repeat-x}
 .top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:22px 5vw 8px}
@@ -141,7 +154,8 @@ export default function App() {
   const [tab, setTab] = useState('bridge')
   const [account, setAccount] = useState(null)
   const [bal, setBal] = useState({})
-  const [tokens, setTokens] = useState([])
+  const [taddr, setTaddr] = useState('')
+  const [tv, setTv] = useState(null)
   const [tnet, setTnet] = useState('giwa')
   const [l2k, setL2k] = useState('giwa')
   const [dir, setDir] = useState('in')
@@ -156,6 +170,7 @@ export default function App() {
   const [lres, setLres] = useState(null)
 
   const net = NETS[l2k]
+  useEffect(() => { document.title = APP_NAME }, [])
   async function run(label, fn) {
     setBusy(true); setMsg({ t: 'info', m: label })
     try { const r = await fn(); setMsg(r ? { t: 'ok', m: r } : null) } catch (e) { setMsg({ t: 'err', m: e?.shortMessage || e?.message || 'Something went wrong.' }) }
@@ -164,9 +179,9 @@ export default function App() {
 
   const refresh = useCallback(async (a = account) => {
     if (!a) return
-    const [s, g, r, found] = await Promise.all([l1.getBalance({ address: a }), pg.getBalance({ address: a }), pr.getBalance({ address: a }).catch(() => null), discover(tnet, a)])
-    setBal({ sepolia: s, giwa: g, robinhood: r }); setTokens(found)
-  }, [account, tnet])
+    const [s, g, r] = await Promise.all([l1.getBalance({ address: a }), pg.getBalance({ address: a }), pr.getBalance({ address: a }).catch(() => null)])
+    setBal({ sepolia: s, giwa: g, robinhood: r })
+  }, [account])
 
   useEffect(() => {
     const e = window.ethereum
@@ -236,11 +251,21 @@ export default function App() {
     refresh(); checkAll(); return `ETH released on Ethereum Sepolia.\n${h}`
   })
 
+  const loadTokens = (a = taddr || account, tn = tnet) => run('Looking up tokens…', async () => {
+    if (!a) return null
+    if (!isAddress(a)) throw new Error('Enter a valid 0x address.')
+    const [eth, list] = await Promise.all([NETS[tn].pub.getBalance({ address: a }), discover(tn, a)])
+    setTv({ a, eth, list: list.filter((t) => t.balance > 0n) })
+    return null
+  })
+  useEffect(() => { if (tab === 'tokens' && !taddr && account) loadTokens(account, tnet) }, [tab, tnet, account]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const addToken = () => run('Reading token…', async () => {
     if (!isAddress(addr)) throw new Error('That is not a valid contract address.')
-    const t = await readToken(tnet, addr, account)
+    const owner = tv?.a || taddr || account
+    const t = await readToken(tnet, addr, owner)
     save(`custom_${tnet}`, [...new Set([...load(`custom_${tnet}`, []), addr])])
-    setTokens((p) => [...p.filter((x) => !same(x.address, addr)), t]); setAddr('')
+    setAddr(''); await loadTokens(owner, tnet)
     return `Added ${t.symbol}.`
   })
 
@@ -265,7 +290,6 @@ export default function App() {
   const go = (t) => { setTab(t); setMsg(null) }
   const from = dir === 'in' ? { n: NETS.sepolia.name, b: bal.sepolia } : { n: net.name, b: bal[l2k] }
   const to = dir === 'in' ? { n: net.name, b: bal[l2k] } : { n: NETS.sepolia.name, b: bal.sepolia }
-  const shown = tokens.filter((t) => t.balance > 0n)
 
   return (
     <>
@@ -327,24 +351,29 @@ export default function App() {
 
           {tab === 'tokens' && (<>
             <h2>My tokens</h2>
-            <p className="sub">Every token the explorer finds on your address, including ones your wallet doesn’t show.</p>
+            <p className="sub">Every token the explorer finds on an address, including ones a wallet doesn’t show. Uses your wallet by default, or paste any address.</p>
             <label htmlFor="tn">Network</label>
-            <NetSelect id="tn" value={tnet} onChange={(v) => { setTnet(v); setTokens([]) }} keys={L2K} />
-            {!account ? <button className="btn" onClick={connect}>Connect wallet</button> : (<>
-              <div className="row" style={{ marginTop: 10 }}><span>ETH</span><b>{fmt(bal[tnet])}</b></div>
-              {shown.map((t) => (
+            <NetSelect id="tn" value={tnet} onChange={(v) => { setTnet(v); setTv(null); if (taddr) loadTokens(taddr, v) }} keys={L2K} />
+            <label htmlFor="ta">Wallet address</label>
+            <input id="ta" placeholder={account ? 'Your connected wallet, or paste another 0x…' : '0x…'} value={taddr} onChange={(e) => setTaddr(e.target.value.trim())} onKeyDown={(e) => e.key === 'Enter' && !busy && loadTokens()} />
+            <button className="btn" disabled={busy || (!taddr && !account)} onClick={() => loadTokens()}>
+              {taddr ? 'Look up tokens' : account ? 'Refresh my tokens' : 'Paste an address or connect your wallet'}
+            </button>
+            {taddr && account && <button className="btn sm alt" style={{ marginTop: 10 }} onClick={() => { setTaddr(''); loadTokens(account, tnet) }}>Use my wallet</button>}
+            <Msg />
+            {tv && (<div style={{ marginTop: 18 }}>
+              <div className="row"><span>{short(tv.a)}</span><b>{fmt(tv.eth)} ETH</b></div>
+              {tv.list.map((t) => (
                 <div className="row" key={t.address}>
                   <div><b style={{ textAlign: 'left' }}>{t.symbol}</b><br /><a href={`${NETS[tnet].exp}/token/${t.address}`} target="_blank" rel="noreferrer">{short(t.address)}</a></div>
                   <b>{fmt(t.balance, t.decimals)}</b>
                 </div>
               ))}
-              {shown.length === 0 && <p className="sub" style={{ marginTop: 14 }}>No tokens found yet. Get some from the faucet, or add a token by address below.</p>}
-              <button className="btn sm alt" style={{ marginTop: 14 }} onClick={() => run('Refreshing…', async () => { await refresh() })}>Refresh</button>
+              {tv.list.length === 0 && <p className="sub" style={{ marginTop: 14 }}>No tokens found on this address yet. If you know a token’s contract, add it below.</p>}
               <h3>Add a token by address</h3>
               <input aria-label="Token contract address" placeholder="0x…" value={addr} onChange={(e) => setAddr(e.target.value.trim())} />
               <button className="btn" disabled={!addr || busy} onClick={addToken}>Add token</button>
-            </>)}
-            <Msg />
+            </div>)}
           </>)}
 
           {tab === 'lookup' && (<>
@@ -359,7 +388,7 @@ export default function App() {
             {lres && (<div style={{ marginTop: 18 }}>
               <div className="row"><span>Network</span><b>{lres.n.name}</b></div>
               <div className="row"><span>Type</span><b>{lres.isC ? `Contract (${lres.size} bytes)` : 'Wallet'}</b></div>
-              <div className="row"><span>ETH</span><b>{fmt(lres.b)}</b></div>
+              <div className="row"><span>{lres.n.sym || 'ETH'}</span><b>{fmt(lres.b)}</b></div>
               <div className="row"><span>Transactions sent</span><b>{lres.count}</b></div>
               {lres.toks.map((t) => <div className="row" key={t.address}><span>{t.symbol}</span><b>{fmt(t.balance, t.decimals)}</b></div>)}
               <p style={{ margin: '14px 0 0' }}><a href={`${lres.n.exp}/address/${lres.a}`} target="_blank" rel="noreferrer">Open in explorer</a></p>
