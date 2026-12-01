@@ -4,7 +4,7 @@ import * as chains from 'viem/chains'
 import { publicActionsL1, publicActionsL2, walletActionsL1, walletActionsL2, getWithdrawals } from 'viem/op-stack'
 
 // Uygulama adını sadece bu satırdan değiştir.
-const APP_NAME = 'Waypoint'
+const APP_NAME = 'Layerwalk'
 
 const { sepolia } = chains
 const GIWA_EXP = 'https://sepolia-explorer.giwa.io'
