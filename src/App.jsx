@@ -1,824 +1,381 @@
-import { useState, useEffect } from 'react'
-import { createWalletClient, createPublicClient, custom, http, fallback, formatEther, toHex } from 'viem'
-import { AppKit } from '@circle-fin/app-kit'
-import { createViemAdapterFromProvider } from '@circle-fin/adapter-viem-v2'
+import { useState, useEffect, useCallback } from 'react'
+import { createPublicClient, createWalletClient, custom, http, defineChain, parseAbi, parseEther, formatUnits, isAddress } from 'viem'
+import * as chains from 'viem/chains'
+import { publicActionsL1, publicActionsL2, walletActionsL1, walletActionsL2, getWithdrawals } from 'viem/op-stack'
 
-const ARC_TESTNET = {
-  id: 5042002,
-  name: 'Arc Testnet',
-  nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 },
-  rpcUrls: { default: { http: ['https://rpc.testnet.arc.network'] } },
-  blockExplorers: { default: { name: 'ArcScan', url: 'https://testnet.arcscan.app' } },
+// Uygulama adını sadece bu satırdan değiştir.
+const APP_NAME = 'Waypoint'
+
+const { sepolia } = chains
+const GIWA_EXP = 'https://sepolia-explorer.giwa.io'
+const RH_EXP = 'https://explorer.testnet.chain.robinhood.com'
+const RH_INBOX = '0xF2939afA86F6f933A3CE17fCAB007907B6b0B7a4' // Robinhood Chain Testnet Delayed Inbox (Sepolia)
+const ARBSYS = '0x0000000000000000000000000000000000000064' // Arbitrum ArbSys precompile
+const CLAIM_URL = 'https://portal.arbitrum.io/bridge?sourceChain=robinhood-chain-testnet&destinationChain=sepolia'
+
+// viem'in kendi giwaSepolia tanımı varsa onu kullanır (viem'i güncelle), yoksa dokümandaki adreslerle tanımlar.
+const giwa = chains.giwaSepolia ?? defineChain({
+  id: 91342, name: 'GIWA Sepolia', sourceId: sepolia.id,
+  nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+  rpcUrls: { default: { http: ['https://sepolia-rpc.giwa.io'] } },
+  blockExplorers: { default: { name: 'GIWA Explorer', url: GIWA_EXP } },
+  contracts: {
+    portal: { [sepolia.id]: { address: '0x956962C34687A954e611A83619ABaA37Ce6bC78A' } },
+    l1StandardBridge: { [sepolia.id]: { address: '0x77b2ffc0F57598cAe1DB76cb398059cF5d10A7E7' } },
+    // Doküman örneğindeki 3. adres; rolü (disputeGameFactory) doğrulanmadı.
+    disputeGameFactory: { [sepolia.id]: { address: '0x37347caB2afaa49B776372279143D71ad1f354F6' } },
+  },
+})
+const rh = defineChain({
+  id: 46630, name: 'Robinhood Chain Testnet',
+  nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+  rpcUrls: { default: { http: ['https://rpc.testnet.chain.robinhood.com'] } },
+  blockExplorers: { default: { name: 'Robinhood Explorer', url: RH_EXP } },
+})
+
+const l1 = createPublicClient({ chain: sepolia, transport: http('https://ethereum-sepolia-rpc.publicnode.com') }).extend(publicActionsL1())
+const pg = createPublicClient({ chain: giwa, transport: http('https://sepolia-rpc.giwa.io') }).extend(publicActionsL2())
+const pr = createPublicClient({ chain: rh, transport: http('https://rpc.testnet.chain.robinhood.com') })
+const wal = (chain, account) => createWalletClient({ account, chain, transport: custom(window.ethereum) })
+const wL1 = (a) => wal(sepolia, a).extend(walletActionsL1())
+const wL2 = (a) => wal(giwa, a).extend(walletActionsL2())
+
+const NETS = {
+  sepolia: { name: 'Ethereum Sepolia', chain: sepolia, exp: 'https://sepolia.etherscan.io', pub: l1 },
+  giwa: { name: 'GIWA Sepolia', chain: giwa, exp: GIWA_EXP, pub: pg, bs: true },
+  robinhood: { name: 'Robinhood Chain Testnet', chain: rh, exp: RH_EXP, pub: pr, bs: true },
 }
+const L2K = ['giwa', 'robinhood']
 
-const SEPOLIA = {
-  id: 11155111,
-  name: 'Ethereum Sepolia',
-  nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 },
-  rpcUrls: { default: { http: ['https://ethereum-sepolia-rpc.publicnode.com', 'https://sepolia.gateway.tenderly.co'] } },
-  blockExplorers: { default: { name: 'Etherscan', url: 'https://sepolia.etherscan.io' } },
-}
+const ERC20 = parseAbi(['function balanceOf(address) view returns (uint256)', 'function decimals() view returns (uint8)', 'function symbol() view returns (string)'])
+const INBOX_ABI = parseAbi(['function depositEth() payable returns (uint256)'])
+const ARBSYS_ABI = parseAbi(['function withdrawEth(address destination) payable returns (uint256)'])
+const WS = { 'waiting-to-prove': 'Waiting for the proof window (a few hours)', 'ready-to-prove': 'Ready: prove on Ethereum', 'waiting-to-finalize': 'Proved. Waiting out the challenge period', 'ready-to-finalize': 'Ready: finalize on Ethereum', finalized: 'Completed' }
 
-const BASE_SEPOLIA = {
-  id: 84532,
-  name: 'Base Sepolia',
-  nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 },
-  rpcUrls: { default: { http: ['https://sepolia.base.org', 'https://base-sepolia-rpc.publicnode.com'] } },
-  blockExplorers: { default: { name: 'BaseScan', url: 'https://sepolia.basescan.org' } },
-}
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(`${APP_NAME}_${k}`)) ?? d } catch { return d } }
+const save = (k, v) => { try { localStorage.setItem(`${APP_NAME}_${k}`, JSON.stringify(v)) } catch { /* yoksay */ } }
+const fmt = (v, d = 18) => (v == null ? '–' : Number(formatUnits(v, d)).toLocaleString('en-US', { maximumFractionDigits: 6 }))
+const short = (s) => `${s.slice(0, 6)}…${s.slice(-4)}`
+const same = (a, b) => a?.toLowerCase() === b?.toLowerCase()
 
-const AVALANCHE_FUJI = {
-  id: 43113,
-  name: 'Avalanche Fuji',
-  nativeCurrency: { name: 'AVAX', symbol: 'AVAX', decimals: 18 },
-  rpcUrls: { default: { http: ['https://api.avax-test.network/ext/bc/C/rpc', 'https://avalanche-fuji-c-chain-rpc.publicnode.com'] } },
-  blockExplorers: { default: { name: 'SnowTrace', url: 'https://testnet.snowtrace.io' } },
-}
-
-const ARBITRUM_SEPOLIA = {
-  id: 421614,
-  name: 'Arbitrum Sepolia',
-  nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 },
-  rpcUrls: { default: { http: ['https://sepolia-rollup.arbitrum.io/rpc', 'https://arbitrum-sepolia-rpc.publicnode.com'] } },
-  blockExplorers: { default: { name: 'Arbiscan', url: 'https://sepolia.arbiscan.io' } },
-}
-
-const HYPEREVM_TESTNET = {
-  id: 998,
-  name: 'HyperEVM Testnet',
-  nativeCurrency: { name: 'HYPE', symbol: 'HYPE', decimals: 18 },
-  rpcUrls: { default: { http: ['https://rpc.hyperliquid-testnet.xyz/evm'] } },
-  blockExplorers: { default: { name: 'HyperEVMScan', url: 'https://testnet.hyperevmscan.io' } },
-}
-
-const ALL_CHAINS = [ARC_TESTNET, SEPOLIA, BASE_SEPOLIA, AVALANCHE_FUJI, ARBITRUM_SEPOLIA, HYPEREVM_TESTNET]
-
-// Circle SDK'nın kendi varsayılan RPC'leri yerine bizim RPC'lerimizi kullanması için
-const publicClientCache = {}
-function getPublicClientForChain({ chain }) {
-  const id = Number(chain?.chainId ?? chain?.id)
-  const viemChain = ALL_CHAINS.find(c => c.id === id) || ALL_CHAINS.find(c => c.name === chain?.name)
-  if (!viemChain) throw new Error(`No RPC configured for chain: ${chain?.name || id}`)
-  if (!publicClientCache[viemChain.id]) {
-    publicClientCache[viemChain.id] = createPublicClient({
-      chain: viemChain,
-      transport: fallback(viemChain.rpcUrls.default.http.map(url => http(url))),
-    })
-  }
-  return publicClientCache[viemChain.id]
-}
-
-// Cüzdana giden işlemlerde gas ücretini taban ücretin üzerine çıkarır.
-// Ayrıca toplu (batch) gönderimi kapatır, çünkü batch'te ücreti cüzdan belirliyor ve
-// Arbitrum Sepolia'da tam sınırda kalıp "max fee per gas less than block base fee" hatası veriyor.
-function makeSafeFeeProvider(base) {
-  return {
-    request: async ({ method, params }) => {
-      if (method === 'wallet_getCapabilities') return {}
-      if (method === 'wallet_sendCalls') {
-        const err = new Error('Batched transactions are disabled by ArcGate.')
-        err.code = 4200
-        throw err
-      }
-      if (method === 'eth_sendTransaction' && params?.[0]) {
-        const tx = { ...params[0] }
-        try {
-          const chainIdHex = await base.request({ method: 'eth_chainId' })
-          const chain = ALL_CHAINS.find(c => c.id === parseInt(chainIdHex, 16))
-          if (chain) {
-            const pub = getPublicClientForChain({ chain })
-            const block = await pub.getBlock()
-            const baseFee = block.baseFeePerGas
-            if (baseFee != null) {
-              const prio = tx.maxPriorityFeePerGas != null
-                ? BigInt(tx.maxPriorityFeePerGas)
-                : await pub.estimateMaxPriorityFeePerGas().catch(() => 0n)
-              const floor = baseFee * 3n + prio
-              if (tx.gasPrice != null) {
-                if (BigInt(tx.gasPrice) < floor) tx.gasPrice = toHex(floor)
-              } else {
-                const current = tx.maxFeePerGas != null ? BigInt(tx.maxFeePerGas) : 0n
-                if (current < floor) tx.maxFeePerGas = toHex(floor)
-                tx.maxPriorityFeePerGas = toHex(prio)
-              }
-            }
-          }
-        } catch { /* ücret ayarlanamazsa işlemi olduğu gibi gönder */ }
-        return base.request({ method, params: [tx, ...params.slice(1)] })
-      }
-      return base.request({ method, params })
-    },
-    on: (...args) => base.on?.(...args),
-    removeListener: (...args) => base.removeListener?.(...args),
+async function ensureChain(c) {
+  const hex = '0x' + c.id.toString(16)
+  if ((await window.ethereum.request({ method: 'eth_chainId' })) === hex) return
+  try {
+    await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: hex }] })
+  } catch (e) {
+    if (e?.code !== 4902 && e?.data?.originalError?.code !== 4902) throw e
+    await window.ethereum.request({ method: 'wallet_addEthereumChain', params: [{ chainId: hex, chainName: c.name, nativeCurrency: c.nativeCurrency, rpcUrls: c.rpcUrls.default.http, blockExplorerUrls: [c.blockExplorers.default.url] }] })
   }
 }
 
-function makeAdapter() {
-  return createViemAdapterFromProvider({ provider: makeSafeFeeProvider(window.ethereum), getPublicClient: getPublicClientForChain })
+async function readToken(net, ad, a) {
+  const c = { address: ad, abi: ERC20 }, p = NETS[net].pub
+  const [symbol, decimals, balance] = await Promise.all([
+    p.readContract({ ...c, functionName: 'symbol' }),
+    p.readContract({ ...c, functionName: 'decimals' }),
+    p.readContract({ ...c, functionName: 'balanceOf', args: [a] }),
+  ])
+  return { address: ad, symbol, decimals: Number(decimals), balance }
 }
 
-// CCTP V2 (testnet) — takılan transferleri elle tamamlamak için
-const CCTP_DOMAINS = { sepolia: 0, avalanche: 1, arbitrum: 3, base: 6, hyperevm: 19, arc: 26 }
-const MESSAGE_TRANSMITTER_V2 = '0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275'
-const IRIS_SANDBOX = 'https://iris-api-sandbox.circle.com'
-const MESSAGE_TRANSMITTER_ABI = [
-  { name: 'receiveMessage', type: 'function', stateMutability: 'nonpayable', inputs: [{ name: 'message', type: 'bytes' }, { name: 'attestation', type: 'bytes' }], outputs: [{ type: 'bool' }] },
-]
-
-const TOKENS = {
-  arc: [
-    { symbol: 'USDC', address: '0x3600000000000000000000000000000000000000', decimals: 6 },
-    { symbol: 'EURC', address: '0x89B50855Aa3bE2F677cD6303Cec089B5F319D72a', decimals: 6 },
-  ],
-  base: [
-    { symbol: 'USDC', address: '0x036CbD53842c5426634e7929541eC2318f3dCF7e', decimals: 6 },
-  ],
-  avalanche: [
-    { symbol: 'USDC', address: '0x5425890298aed601595a70AB815c96711a31Bc65', decimals: 6 },
-  ],
-  arbitrum: [
-    { symbol: 'USDC', address: '0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d', decimals: 6 },
-  ],
-  hyperevm: [
-    { symbol: 'USDC', address: '0x2B3370eE501B4a559b57D449569354196457D8Ab', decimals: 6 },
-  ],
-  sepolia: [
-    { symbol: 'USDC', address: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238', decimals: 6 },
-    { symbol: 'EURC', address: '0x08210F9170F89Ab7658F0B5E3fF39b0E03C594D4', decimals: 6 },
-  ],
+// Explorer indeksindeki tüm ERC-20'leri bulur (cüzdanda görünmeyenler dahil), elle eklenenleri de okur.
+async function discover(net, a, withCustom = true) {
+  const map = new Map()
+  try {
+    const j = await (await fetch(`${NETS[net].exp}/api/v2/addresses/${a}/token-balances`)).json()
+    for (const x of Array.isArray(j) ? j : []) {
+      const t = x.token
+      if (!t || (t.type && t.type !== 'ERC-20')) continue
+      const ad = t.address_hash || t.address
+      if (ad) map.set(ad.toLowerCase(), { address: ad, symbol: t.symbol || '?', decimals: Number(t.decimals ?? 18), balance: BigInt(x.value) })
+    }
+  } catch { /* explorer ulaşılamazsa elle eklenenlerle devam */ }
+  if (withCustom) for (const ad of load(`custom_${net}`, [])) { try { map.set(ad.toLowerCase(), await readToken(net, ad, a)) } catch { /* yoksay */ } }
+  return [...map.values()]
 }
 
-const NET_KEY = {
-  Arc_Testnet: 'arc',
-  Ethereum_Sepolia: 'sepolia',
-  Base_Sepolia: 'base',
-  Avalanche_Fuji: 'avalanche',
-  Arbitrum_Sepolia: 'arbitrum',
-  HyperEVM_Testnet: 'hyperevm',
-}
+const wStatus = async (hash) => l1.getWithdrawalStatus({ receipt: await pg.getTransactionReceipt({ hash }), targetChain: giwa })
 
-const ERC20_ABI = [
-  { name: 'approve', type: 'function', stateMutability: 'nonpayable', inputs: [{ name: 'spender', type: 'address' }, { name: 'amount', type: 'uint256' }], outputs: [{ type: 'bool' }] },
-  { name: 'balanceOf', type: 'function', stateMutability: 'view', inputs: [{ name: 'account', type: 'address' }], outputs: [{ type: 'uint256' }] },
-  { name: 'decimals', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint8' }] },
-  { name: 'symbol', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ type: 'string' }] },
-]
-
-const getChainConfig = (net) => net === 'hyperevm' ? HYPEREVM_TESTNET : net === 'arbitrum' ? ARBITRUM_SEPOLIA : net === 'arc' ? ARC_TESTNET : net === 'base' ? BASE_SEPOLIA : net === 'avalanche' ? AVALANCHE_FUJI : SEPOLIA
-const getExplorerUrl = (net) => getChainConfig(net).blockExplorers.default.url
-
-const styles = {
-  app: { minHeight: '100vh', background: 'linear-gradient(135deg, #0a0e1a 0%, #0d1229 50%, #0a0e1a 100%)', display: 'flex', flexDirection: 'column' },
-  nav: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '1.25rem 2rem', borderBottom: '1px solid rgba(196, 158, 71, 0.15)', backdropFilter: 'blur(10px)', position: 'sticky', top: 0, zIndex: 100, background: 'rgba(10, 14, 26, 0.85)' },
-  logo: { display: 'flex', alignItems: 'center', gap: '10px' },
-  logoIcon: { width: '32px', height: '32px', background: 'linear-gradient(135deg, #c49e47, #e8c97a)', borderRadius: '8px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '16px' },
-  logoText: { fontSize: '20px', fontWeight: '700', background: 'linear-gradient(135deg, #c49e47, #e8c97a)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', letterSpacing: '0.5px' },
-  navRight: { display: 'flex', alignItems: 'center', gap: '12px' },
-  walletBadge: { padding: '6px 14px', borderRadius: '20px', border: '1px solid rgba(196, 158, 71, 0.4)', fontSize: '13px', color: '#c49e47', fontFamily: 'monospace' },
-  connectNavBtn: { padding: '8px 18px', borderRadius: '20px', border: 'none', background: 'linear-gradient(135deg, #c49e47, #e8c97a)', color: '#0a0e1a', fontSize: '13px', fontWeight: '700', cursor: 'pointer' },
-  hero: { textAlign: 'center', padding: '4rem 2rem 2rem' },
-  heroTitle: { fontSize: '48px', fontWeight: '800', background: 'linear-gradient(135deg, #c49e47, #e8c97a, #c49e47)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', marginBottom: '12px', letterSpacing: '-1px' },
-  heroSub: { fontSize: '16px', color: 'rgba(232, 224, 204, 0.6)', maxWidth: '500px', margin: '0 auto', lineHeight: '1.6' },
-  tabs: { display: 'flex', justifyContent: 'center', gap: '8px', padding: '2rem 1rem 0', flexWrap: 'wrap' },
-  tab: (active) => ({ padding: '10px 22px', borderRadius: '24px', border: active ? 'none' : '1px solid rgba(196, 158, 71, 0.25)', background: active ? 'linear-gradient(135deg, #c49e47, #e8c97a)' : 'transparent', color: active ? '#0a0e1a' : 'rgba(196, 158, 71, 0.7)', fontSize: '14px', fontWeight: active ? '700' : '500', cursor: 'pointer', transition: 'all 0.2s' }),
-  main: { flex: 1, display: 'flex', justifyContent: 'center', padding: '2rem 1rem 4rem' },
-  card: { background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(196, 158, 71, 0.2)', borderRadius: '20px', padding: '2rem', width: '100%', maxWidth: '460px', backdropFilter: 'blur(10px)' },
-  cardTitle: { fontSize: '18px', fontWeight: '600', color: '#e8e0cc', marginBottom: '4px' },
-  cardSub: { fontSize: '13px', color: 'rgba(232, 224, 204, 0.5)', marginBottom: '1.5rem' },
-  label: { fontSize: '12px', color: 'rgba(196, 158, 71, 0.8)', marginBottom: '6px', fontWeight: '600', letterSpacing: '0.5px', textTransform: 'uppercase' },
-  select: { width: '100%', padding: '12px 16px', borderRadius: '12px', border: '1px solid rgba(196, 158, 71, 0.2)', background: 'rgba(255,255,255,0.05)', color: '#e8e0cc', fontSize: '14px', marginBottom: '1rem', outline: 'none', cursor: 'pointer', boxSizing: 'border-box' },
-  input: { width: '100%', padding: '12px 16px', borderRadius: '12px', border: '1px solid rgba(196, 158, 71, 0.2)', background: 'rgba(255,255,255,0.05)', color: '#e8e0cc', fontSize: '14px', marginBottom: '1rem', outline: 'none', boxSizing: 'border-box' },
-  arrow: { display: 'flex', justifyContent: 'center', alignItems: 'center', margin: '0.5rem 0', color: '#c49e47', fontSize: '20px' },
-  btn: (disabled) => ({ width: '100%', padding: '14px', borderRadius: '12px', border: 'none', background: disabled ? 'rgba(196, 158, 71, 0.2)' : 'linear-gradient(135deg, #c49e47, #e8c97a)', color: disabled ? 'rgba(196, 158, 71, 0.4)' : '#0a0e1a', fontSize: '15px', fontWeight: '700', cursor: disabled ? 'not-allowed' : 'pointer', transition: 'all 0.2s', marginTop: '0.5rem' }),
-  statusBox: (type) => ({ padding: '12px 16px', borderRadius: '10px', fontSize: '13px', marginTop: '1rem', background: type === 'success' ? 'rgba(196, 158, 71, 0.1)' : type === 'error' ? 'rgba(220, 38, 38, 0.1)' : 'rgba(255,255,255,0.05)', border: `1px solid ${type === 'success' ? 'rgba(196,158,71,0.3)' : type === 'error' ? 'rgba(220,38,38,0.3)' : 'rgba(255,255,255,0.1)'}`, color: type === 'success' ? '#e8c97a' : type === 'error' ? '#f87171' : 'rgba(232,224,204,0.7)', lineHeight: '1.5', wordBreak: 'break-all', whiteSpace: 'pre-wrap' }),
-  faucetBtn: { display: 'block', width: '100%', padding: '14px', borderRadius: '12px', border: '1px solid rgba(196, 158, 71, 0.4)', background: 'transparent', color: '#c49e47', fontSize: '15px', fontWeight: '600', cursor: 'pointer', textAlign: 'center', textDecoration: 'none', marginTop: '1rem', transition: 'all 0.2s', boxSizing: 'border-box' },
-  divider: { height: '1px', background: 'rgba(196, 158, 71, 0.15)', margin: '1.5rem 0' },
-  infoRow: { display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'rgba(232, 224, 204, 0.5)', marginBottom: '6px' },
-  infoVal: { color: '#e8e0cc' },
-  resultBox: { background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(196, 158, 71, 0.15)', borderRadius: '12px', padding: '1rem', marginTop: '1rem' },
-  resultRow: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', fontSize: '13px', marginBottom: '8px', gap: '8px' },
-  resultLabel: { color: 'rgba(196, 158, 71, 0.8)', fontWeight: '600', minWidth: '80px' },
-  resultVal: { color: '#e8e0cc', wordBreak: 'break-all', textAlign: 'right' },
-  infoCard: { background: 'rgba(196,158,71,0.06)', border: '1px solid rgba(196,158,71,0.15)', borderRadius: '12px', padding: '14px', marginBottom: '1rem' },
-}
-
-const CHAIN_OPTIONS = [
-  ['Ethereum_Sepolia', 'Ethereum Sepolia'],
-  ['Arc_Testnet', 'Arc Testnet'],
-  ['Base_Sepolia', 'Base Sepolia'],
-  ['Avalanche_Fuji', 'Avalanche Fuji'],
-  ['Arbitrum_Sepolia', 'Arbitrum Sepolia'],
-  ['HyperEVM_Testnet', 'HyperEVM Testnet'],
-]
-
-const stepTxHash = (s) => s?.txHash || s?.data?.txHash || s?.transactionHash || ''
-// Cüzdan approve+burn'ü tek pakette gönderirse SDK bu adımı 'batch' olarak raporluyor
-const findBurnStep = (steps = []) => steps.find(s => s.name === 'burn') || steps.find(s => s.name === 'batch')
+const css = `
+@import url('https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&display=swap');
+:root{--ink:#14262b;--tile:#24424a;--cel:#e3eee8;--paper:#f3f8f5;--line:#c4d8cf;--mute:#5d7a72;--acc:#1b6b5f;--bad:#a33a2c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--cel);color:var(--ink);font-family:'Schibsted Grotesk',system-ui,sans-serif}
+.roof{height:14px;background:radial-gradient(circle at 14px 0,var(--tile) 13px,transparent 14px) 0 0/28px 14px repeat-x}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:22px 5vw 8px}
+.brand{font-size:30px;font-weight:800;letter-spacing:-1px}
+.right{display:flex;align-items:center;gap:14px;font-size:14px;flex-wrap:wrap}
+.right a{color:var(--tile)}
+.wal{padding:9px 16px;border-radius:6px;border:1.5px solid var(--tile);background:transparent;color:var(--tile);font:inherit;font-weight:700;cursor:pointer}
+.wal.on{background:var(--tile);color:var(--paper);cursor:default}
+.body{display:flex;gap:5vw;padding:28px 5vw 64px;max-width:1040px;margin:0 auto;flex-wrap:wrap}
+.nav{display:flex;flex-direction:column;gap:2px;min-width:160px}
+.nav button{text-align:left;padding:10px 14px;border:0;border-left:3px solid transparent;background:none;font:inherit;font-size:17px;font-weight:500;color:var(--mute);cursor:pointer}
+.nav button.on{border-left-color:var(--acc);color:var(--ink);font-weight:700}
+.nav small{display:block;margin:18px 14px 0;color:var(--mute);line-height:1.5}
+.panel{flex:1;min-width:290px;max-width:540px;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:26px}
+h2{margin:0 0 4px;font-size:24px;letter-spacing:-.5px}
+.sub{color:var(--mute);font-size:14px;margin:0 0 20px;line-height:1.5}
+label{display:block;font-size:13px;font-weight:700;margin:16px 0 6px}
+input,select{width:100%;padding:12px;border:1px solid var(--line);border-radius:6px;background:#fff;font:inherit;color:var(--ink)}
+input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.btn{width:100%;margin-top:18px;padding:14px;border:0;border-radius:6px;background:var(--ink);color:var(--paper);font:inherit;font-weight:700;font-size:16px;cursor:pointer}
+.btn:disabled{opacity:.35;cursor:not-allowed}
+.btn.sm{width:auto;margin:0;padding:7px 12px;font-size:13px}
+.btn.alt{background:transparent;color:var(--ink);border:1.5px solid var(--ink)}
+.route{display:flex;align-items:center;gap:10px;margin:2px 0 4px}
+.route div{flex:1;padding:12px;border:1px solid var(--line);border-radius:6px;background:#fff}
+.route b{display:block;font-size:15px}.route span{font-size:13px;color:var(--mute)}
+.flip{border:1.5px solid var(--tile);background:none;color:var(--tile);width:36px;height:36px;border-radius:50%;font-size:17px;cursor:pointer;flex:none}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid var(--line);font-size:14px}
+.row span{color:var(--mute)}.row b{font-weight:600;word-break:break-all;text-align:right}
+.msg{margin-top:16px;padding:12px 14px;border-left:4px solid var(--tile);background:#fff;font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-all}
+.msg.ok{border-color:var(--acc)}.msg.err{border-color:var(--bad);color:var(--bad)}
+h3{margin:28px 0 4px;font-size:16px}
+a{color:var(--acc)}
+@media(max-width:700px){.nav{flex-direction:row;overflow-x:auto;width:100%}.nav button{border-left:0;border-bottom:3px solid transparent;white-space:nowrap}.nav button.on{border-bottom-color:var(--acc)}.nav small{display:none}}
+`
 
 export default function App() {
   const [tab, setTab] = useState('bridge')
   const [account, setAccount] = useState(null)
-  const [loading, setLoading] = useState(false)
-  const [walletBalance, setWalletBalance] = useState(null)
-
+  const [bal, setBal] = useState({})
+  const [tokens, setTokens] = useState([])
+  const [tnet, setTnet] = useState('giwa')
+  const [l2k, setL2k] = useState('giwa')
+  const [dir, setDir] = useState('in')
   const [amount, setAmount] = useState('')
-  const [bridgeStatus, setBridgeStatus] = useState(null)
-  const [fromChain, setFromChain] = useState('Ethereum_Sepolia')
-  const [toChain, setToChain] = useState('Arc_Testnet')
-  const [failedBridge, setFailedBridge] = useState(null) // { result, to }
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState(null)
+  const [wds, setWds] = useState(() => load('wd', []))
+  const [wst, setWst] = useState({})
+  const [addr, setAddr] = useState('')
+  const [lnet, setLnet] = useState('giwa')
+  const [laddr, setLaddr] = useState('')
+  const [lres, setLres] = useState(null)
 
-  const [recoverChain, setRecoverChain] = useState('Ethereum_Sepolia')
-  const [recoverHash, setRecoverHash] = useState('')
-  const [recoverStatus, setRecoverStatus] = useState(null)
+  const net = NETS[l2k]
+  async function run(label, fn) {
+    setBusy(true); setMsg({ t: 'info', m: label })
+    try { const r = await fn(); setMsg(r ? { t: 'ok', m: r } : null) } catch (e) { setMsg({ t: 'err', m: e?.shortMessage || e?.message || 'Something went wrong.' }) }
+    setBusy(false)
+  }
 
-  const [unifiedBalances, setUnifiedBalances] = useState(null)
-  const [unifiedStatus, setUnifiedStatus] = useState(null)
-  const [unifiedSubTab, setUnifiedSubTab] = useState('deposit')
-  const [spendTo, setSpendTo] = useState('Ethereum_Sepolia')
-  const [spendRecipient, setSpendRecipient] = useState('')
-  const [spendAmount, setSpendAmount] = useState('')
-  const [spendChain, setSpendChain] = useState('Ethereum_Sepolia')
-  const [lookupAddress, setLookupAddress] = useState('')
-  const [lookupNetwork, setLookupNetwork] = useState('arc')
-  const [lookupResult, setLookupResult] = useState(null)
-  const [lookupStatus, setLookupStatus] = useState(null)
+  const refresh = useCallback(async (a = account) => {
+    if (!a) return
+    const [s, g, r, found] = await Promise.all([l1.getBalance({ address: a }), pg.getBalance({ address: a }), pr.getBalance({ address: a }).catch(() => null), discover(tnet, a)])
+    setBal({ sepolia: s, giwa: g, robinhood: r }); setTokens(found)
+  }, [account, tnet])
 
   useEffect(() => {
-    const saved = localStorage.getItem("arcgate_wallet")
-    if (saved && window.ethereum) {
-      window.ethereum.request({ method: 'eth_accounts' }).then(accounts => {
-        if (accounts.includes(saved)) setAccount(saved)
-      })
-    }
+    const e = window.ethereum
+    if (!e) return
+    e.request({ method: 'eth_accounts' }).then(([a]) => a && setAccount(a)).catch(() => {})
+    const h = ([a]) => setAccount(a || null)
+    e.on?.('accountsChanged', h)
+    return () => e.removeListener?.('accountsChanged', h)
   }, [])
+  useEffect(() => { if (account) refresh().catch(() => {}) }, [account, refresh])
 
-  async function fetchWalletBalance(addr, network) {
-    try {
-      const chain = getChainConfig(network)
-      const token = TOKENS[network]?.find(t => t.symbol === 'USDC')
-      if (!token) { setWalletBalance(null); return }
-      const pub = getPublicClientForChain({ chain })
-      const bal = await pub.readContract({ address: token.address, abi: ERC20_ABI, functionName: "balanceOf", args: [addr] })
-      setWalletBalance((Number(bal) / 1e6).toFixed(2))
-    } catch { setWalletBalance(null) }
+  const checkAll = useCallback(async () => {
+    const s = {}
+    for (const w of wds) if (w.n === 'giwa') { try { s[w.h] = await wStatus(w.h) } catch { s[w.h] = 'pending' } }
+    setWst(s)
+  }, [wds])
+  useEffect(() => { if (tab === 'bridge') checkAll() }, [tab, checkAll])
+
+  async function connect() {
+    if (!window.ethereum) return alert('No wallet found. Install MetaMask or Rabby.')
+    const [a] = await window.ethereum.request({ method: 'eth_requestAccounts' })
+    setAccount(a)
   }
 
-  async function switchNetwork(chain) {
-    const targetChainId = `0x${chain.id.toString(16)}`
-    const currentChainId = await window.ethereum.request({ method: 'eth_chainId' })
-    if (currentChainId === targetChainId) return
-    try {
-      await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: targetChainId }] })
-    } catch (e) {
-      // Ağ cüzdanda kayıtlı değilse ekle
-      if (e?.code === 4902) {
-        try {
-          await window.ethereum.request({
-            method: 'wallet_addEthereumChain',
-            params: [{
-              chainId: targetChainId,
-              chainName: chain.name,
-              nativeCurrency: chain.nativeCurrency,
-              rpcUrls: chain.rpcUrls.default.http,
-              blockExplorerUrls: [chain.blockExplorers.default.url],
-            }],
-          })
-        } catch { }
-      }
-    }
-    const finalChainId = await window.ethereum.request({ method: 'eth_chainId' })
-    if (finalChainId !== targetChainId) {
-      throw new Error(`Please switch to ${chain.name} in your wallet and try again.`)
-    }
-    const netKey = Object.keys(CCTP_DOMAINS).find(k => getChainConfig(k).id === chain.id)
-    if (account && netKey) fetchWalletBalance(account, netKey)
-  }
-
-  async function connectWallet() {
-    if (!window.ethereum) { alert('No EVM wallet found. Install MetaMask or Rabby.'); return }
-    try {
-      const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' })
-      setAccount(accounts[0]); localStorage.setItem("arcgate_wallet", accounts[0])
-      fetchWalletBalance(accounts[0], 'arc')
-    } catch { alert('Connection cancelled.') }
-  }
-
-  function describeBridgeResult(result) {
-    const steps = result?.steps || []
-    const failed = steps.find(s => s.state === 'error')
-    const burn = findBurnStep(steps)
-    const burnHash = stepTxHash(burn)
-    let msg = `Bridge did not finish${failed ? ` (failed at: ${failed.name})` : ''}.`
-    if (failed?.error) msg += `\n${failed.error?.message || failed.error}`
-    if (burn?.state === 'success') {
-      msg += `\n\nYour USDC was already sent from the source chain. It is not lost — press "Retry" below to finish the transfer.`
-      if (burnHash) msg += `\nBurn TX: ${burnHash}`
-    }
-    return msg
-  }
-
-  async function handleBridge() {
-    if (!account || !amount) return
-    setLoading(true)
-    setFailedBridge(null)
-    setBridgeStatus({ type: 'info', msg: 'Preparing bridge...' })
-    try {
-      await switchNetwork(getChainConfig(NET_KEY[fromChain]))
-      const adapter = await makeAdapter()
-      const kit = new AppKit()
-      setBridgeStatus({ type: 'info', msg: 'Confirm in your wallet...' })
-      const result = await kit.bridge({ from: { adapter, chain: fromChain }, to: { adapter, chain: toChain }, amount, token: 'USDC' })
-      if (result?.state === 'success') {
-        const mintHash = stepTxHash(result.steps?.find(s => s.name === 'mint'))
-        setBridgeStatus({ type: 'success', msg: `Bridge successful!${mintHash ? `\nMint TX: ${mintHash}` : ''}` })
+  const bridge = () => run(dir === 'in' ? 'Confirm the deposit in your wallet…' : 'Confirm the withdrawal in your wallet…', async () => {
+    const value = parseEther(amount)
+    let hash
+    if (dir === 'in') {
+      await ensureChain(sepolia)
+      if (l2k === 'giwa') {
+        const args = await pg.buildDepositTransaction({ mint: value, to: account })
+        hash = await wL1(account).depositTransaction({ ...args, targetChain: giwa })
       } else {
-        setFailedBridge({ result, to: toChain })
-        setBridgeStatus({ type: 'error', msg: describeBridgeResult(result) })
+        hash = await wL1(account).writeContract({ address: RH_INBOX, abi: INBOX_ABI, functionName: 'depositEth', value })
       }
-    } catch (e) {
-      setBridgeStatus({ type: 'error', msg: e?.message || 'Bridge failed.' })
+      await l1.waitForTransactionReceipt({ hash }); refresh()
+      return `Deposit sent. Your ETH shows up on ${net.name} in a few minutes.\n${hash}`
     }
-    setLoading(false)
-  }
-
-  async function handleRetryBridge() {
-    if (!failedBridge) return
-    // Gönderim (burn) hiç gerçekleşmediyse para cüzdanda: köprüyü baştan yap
-    const burn = findBurnStep(failedBridge.result?.steps)
-    if (burn?.state !== 'success') {
-      setFailedBridge(null)
-      return handleBridge()
+    await ensureChain(net.chain)
+    if (l2k === 'giwa') {
+      const args = await pg.buildInitiateWithdrawal({ to: account, value })
+      hash = await wL2(account).initiateWithdrawal(args)
+    } else {
+      hash = await wal(rh, account).writeContract({ address: ARBSYS, abi: ARBSYS_ABI, functionName: 'withdrawEth', args: [account], value })
     }
-    setLoading(true)
-    setBridgeStatus({ type: 'info', msg: 'Retrying... confirm in your wallet.' })
-    try {
-      await switchNetwork(getChainConfig(NET_KEY[failedBridge.to]))
-      const adapter = await makeAdapter()
-      const kit = new AppKit()
-      const retryFn = (kit.retry || kit.retryBridge)?.bind(kit)
-      if (!retryFn) {
-        const h = stepTxHash(burn)
-        throw new Error(`Automatic retry is not available in this SDK version.${h ? `\nBurn TX: ${h}` : ''}`)
-      }
-      const r = await retryFn(failedBridge.result, { from: adapter, to: adapter })
-      if (r?.state === 'success') {
-        const mintHash = stepTxHash(r.steps?.find(s => s.name === 'mint'))
-        setFailedBridge(null)
-        setBridgeStatus({ type: 'success', msg: `Bridge completed!${mintHash ? `\nMint TX: ${mintHash}` : ''}` })
-      } else {
-        setFailedBridge({ result: r, to: failedBridge.to })
-        setBridgeStatus({ type: 'error', msg: describeBridgeResult(r) + '\n\nIf this keeps failing, use "Finish a stuck transfer" below with the Burn TX.' })
-      }
-    } catch (e) {
-      setBridgeStatus({ type: 'error', msg: (e?.message || 'Retry failed.') + '\n\nYou can also use "Finish a stuck transfer" below with the Burn TX.' })
+    await net.pub.waitForTransactionReceipt({ hash })
+    const next = [{ h: hash, n: l2k }, ...wds]; setWds(next); save('wd', next); refresh()
+    return `Withdrawal started. It appears under “Your withdrawals” once the waiting period is under way.\n${hash}`
+  })
+
+  const prove = (hash) => run('Preparing proof…', async () => {
+    const receipt = await pg.getTransactionReceipt({ hash })
+    const output = await l1.waitToProve({ receipt, targetChain: giwa })
+    const args = await pg.buildProveWithdrawal(output)
+    await ensureChain(sepolia)
+    const h = await wL1(account).proveWithdrawal({ ...args, targetChain: giwa })
+    await l1.waitForTransactionReceipt({ hash: h })
+    checkAll(); return `Proof sent.\n${h}`
+  })
+
+  const finalize = (hash) => run('Confirm the final step in your wallet…', async () => {
+    const receipt = await pg.getTransactionReceipt({ hash })
+    const [withdrawal] = getWithdrawals(receipt)
+    await ensureChain(sepolia)
+    const h = await wL1(account).finalizeWithdrawal({ targetChain: giwa, withdrawal })
+    await l1.waitForTransactionReceipt({ hash: h })
+    refresh(); checkAll(); return `ETH released on Ethereum Sepolia.\n${h}`
+  })
+
+  const addToken = () => run('Reading token…', async () => {
+    if (!isAddress(addr)) throw new Error('That is not a valid contract address.')
+    const t = await readToken(tnet, addr, account)
+    save(`custom_${tnet}`, [...new Set([...load(`custom_${tnet}`, []), addr])])
+    setTokens((p) => [...p.filter((x) => !same(x.address, addr)), t]); setAddr('')
+    return `Added ${t.symbol}.`
+  })
+
+  const lookup = () => run('Looking up…', async () => {
+    if (!isAddress(laddr)) throw new Error('Enter a valid 0x address.')
+    const n = NETS[lnet], p = n.pub
+    const [b, count, code] = await Promise.all([p.getBalance({ address: laddr }), p.getTransactionCount({ address: laddr }), p.getCode({ address: laddr })])
+    const isC = !!code && code !== '0x'
+    let toks = [], txs = []
+    if (n.bs) {
+      toks = (await discover(lnet, laddr, false)).filter((t) => t.balance > 0n)
+      try { txs = ((await (await fetch(`${n.exp}/api/v2/addresses/${laddr}/transactions`)).json()).items || []).slice(0, 8) } catch { /* yoksay */ }
     }
-    setLoading(false)
-  }
+    setLres({ n, a: laddr, b, count, isC, size: isC ? (code.length - 2) / 2 : 0, toks, txs })
+    return null
+  })
 
-  // Burn işlemi yapılmış ama mint olmamış transferi, burn TX hash'i ile tamamlar
-  async function handleRecover() {
-    const hash = recoverHash.trim()
-    if (!account || !hash) return
-    setLoading(true)
-    setRecoverStatus({ type: 'info', msg: 'Checking the transfer with Circle...' })
-    try {
-      const srcDomain = CCTP_DOMAINS[NET_KEY[recoverChain]]
-      const res = await fetch(`${IRIS_SANDBOX}/v2/messages/${srcDomain}?transactionHash=${hash}`)
-      if (res.status === 404) throw new Error('No bridge transfer found for this transaction. Check that the source chain and TX hash are correct, or wait a few minutes and try again.')
-      if (!res.ok) throw new Error(`Circle API error (${res.status}). Try again in a minute.`)
-      const data = await res.json()
-      const msg = data?.messages?.[0]
-      if (!msg) throw new Error('No bridge transfer found for this transaction.')
-      if (msg.status !== 'complete' || !msg.attestation || msg.attestation === 'PENDING') {
-        setRecoverStatus({ type: 'info', msg: 'Circle has not approved this transfer yet. This can take up to 15-20 minutes from Ethereum. Try again shortly.' })
-        setLoading(false)
-        return
-      }
-      const destDomain = Number(msg.decodedMessage?.destinationDomain)
-      const destKey = Object.keys(CCTP_DOMAINS).find(k => CCTP_DOMAINS[k] === destDomain)
-      if (!destKey) throw new Error(`This transfer goes to a chain ArcGate does not support (domain ${destDomain}).`)
-      const destChain = getChainConfig(destKey)
+  const Msg = () => msg && <div className={`msg ${msg.t === 'ok' ? 'ok' : msg.t === 'err' ? 'err' : ''}`}>{msg.m}</div>
+  const NetSelect = ({ id, value, onChange, keys }) => (
+    <select id={id} value={value} onChange={(e) => onChange(e.target.value)}>{keys.map((k) => <option key={k} value={k}>{NETS[k].name}</option>)}</select>
+  )
+  const go = (t) => { setTab(t); setMsg(null) }
+  const from = dir === 'in' ? { n: NETS.sepolia.name, b: bal.sepolia } : { n: net.name, b: bal[l2k] }
+  const to = dir === 'in' ? { n: net.name, b: bal[l2k] } : { n: NETS.sepolia.name, b: bal.sepolia }
+  const shown = tokens.filter((t) => t.balance > 0n)
 
-      await switchNetwork(destChain)
-      const pub = getPublicClientForChain({ chain: destChain })
-
-      // Önce simüle et: mint zaten yapıldıysa burada anlarız
-      try {
-        await pub.simulateContract({ address: MESSAGE_TRANSMITTER_V2, abi: MESSAGE_TRANSMITTER_ABI, functionName: 'receiveMessage', args: [msg.message, msg.attestation], account })
-      } catch (e) {
-        const text = `${e?.shortMessage || ''} ${e?.message || ''}`
-        if (/nonce already used/i.test(text)) {
-          setRecoverStatus({ type: 'success', msg: `This transfer is already complete. Your USDC should be on ${destChain.name}.` })
-          setLoading(false)
-          return
-        }
-        throw e
-      }
-
-      // Taban ücretin üzerinde bol pay bırak (max fee < base fee hatasını önler)
-      const block = await pub.getBlock()
-      const fees = await pub.estimateFeesPerGas().catch(() => ({}))
-      const priority = fees.maxPriorityFeePerGas ?? 0n
-      const base = block.baseFeePerGas ?? fees.maxFeePerGas ?? 0n
-      const maxFeePerGas = base * 3n + priority
-
-      const wallet = createWalletClient({ account, chain: destChain, transport: custom(window.ethereum) })
-      setRecoverStatus({ type: 'info', msg: `Confirm the mint on ${destChain.name} in your wallet...` })
-      const txHash = await wallet.writeContract({
-        address: MESSAGE_TRANSMITTER_V2,
-        abi: MESSAGE_TRANSMITTER_ABI,
-        functionName: 'receiveMessage',
-        args: [msg.message, msg.attestation],
-        maxFeePerGas,
-        maxPriorityFeePerGas: priority,
-      })
-      setRecoverStatus({ type: 'info', msg: 'Waiting for confirmation...' })
-      const receipt = await pub.waitForTransactionReceipt({ hash: txHash })
-      if (receipt.status !== 'success') throw new Error(`Mint transaction failed. TX: ${txHash}`)
-      setRecoverStatus({ type: 'success', msg: `USDC received on ${destChain.name}!\nTX: ${txHash}` })
-      fetchWalletBalance(account, destKey)
-    } catch (e) {
-      const text = e?.shortMessage || e?.message || 'Recovery failed.'
-      setRecoverStatus({ type: 'error', msg: /expired/i.test(text) ? 'Circle’s approval for this transfer has expired. Contact Circle support with your Burn TX.' : text })
-    }
-    setLoading(false)
-  }
-
-  async function handleLookup() {
-    if (!lookupAddress.trim()) return
-    setLoading(true)
-    setLookupStatus({ type: 'info', msg: 'Looking up...' })
-    setLookupResult(null)
-    try {
-      const chain = getChainConfig(lookupNetwork)
-      const publicClient = getPublicClientForChain({ chain })
-      const addr = lookupAddress.trim()
-      const tokens = TOKENS[lookupNetwork]
-
-      const [nativeBalance, txCount, code, ...tokenBalances] = await Promise.all([
-        publicClient.getBalance({ address: addr }),
-        publicClient.getTransactionCount({ address: addr }),
-        publicClient.getBytecode({ address: addr }),
-        ...tokens.map(t => publicClient.readContract({ address: t.address, abi: ERC20_ABI, functionName: 'balanceOf', args: [addr] }).catch(() => 0n)),
-      ])
-
-      const isContract = code && code !== '0x' && code.length > 2
-      const isArc = lookupNetwork === 'arc'
-      const nativeLabel = isArc ? 'USDC (native)' : lookupNetwork === 'avalanche' ? 'AVAX' : lookupNetwork === 'hyperevm' ? 'HYPE' : 'ETH'
-      const nativeFormatted = parseFloat(formatEther(nativeBalance)).toFixed(4)
-      const tokenResults = tokens.map((t, i) => ({ symbol: t.symbol, balance: (Number(tokenBalances[i]) / 10 ** t.decimals).toFixed(4) }))
-
-      let txHistory = []
-      if (lookupNetwork === 'arc') {
-        try {
-          const res = await fetch(`https://testnet.arcscan.app/api/v2/addresses/${addr}/transactions?limit=10`)
-          const data = await res.json()
-          txHistory = (data.items || []).map(tx => ({
-            hash: tx.hash,
-            method: tx.method || tx.tx_types?.[0] || 'transfer',
-            to: tx.to?.hash || '',
-            toName: tx.to?.name || null,
-            isContractCall: tx.to?.is_contract || false,
-            value: tx.value ? (Number(tx.value) / 1e18).toFixed(4) : '0',
-            status: tx.status,
-            timestamp: tx.timestamp,
-          }))
-        } catch { }
-      }
-
-      setLookupResult({
-        address: addr,
-        nativeBalance: nativeFormatted,
-        nativeLabel,
-        tokenBalances: tokenResults,
-        txCount: txCount.toString(),
-        type: isContract ? 'Contract' : 'EOA (Wallet)',
-        bytecodeSize: isContract ? `${((code.length - 2) / 2)} bytes` : '-',
-        network: chain.name,
-        explorerUrl: `${getExplorerUrl(lookupNetwork)}/address/${addr}`,
-        txHistory,
-      })
-      setLookupStatus(null)
-    } catch (e) {
-      setLookupStatus({ type: 'error', msg: e?.message || 'Invalid address or network error.' })
-    }
-    setLoading(false)
-  }
-
-  async function handleDeposit() {
-    if (!account || !spendAmount) return
-    setLoading(true); setUnifiedStatus({ type: 'info', msg: 'Depositing...' })
-    try {
-      await switchNetwork(getChainConfig(NET_KEY[spendChain]))
-      const adapter = await makeAdapter()
-      const kit = new AppKit()
-      const r = await kit.unifiedBalance.deposit({ from: { adapter, chain: spendChain }, amount: spendAmount, token: 'USDC' })
-      setUnifiedStatus({ type: 'success', msg: 'Deposit OK! TX: ' + (r?.txHash || r?.transactionHash || '').slice(0,20) + '...' })
-    } catch(e) { setUnifiedStatus({ type: 'error', msg: e?.message || 'Deposit failed.' }) }
-    setLoading(false)
-  }
-
-  async function handleGetBalances() {
-    if (!account) return
-    setLoading(true); setUnifiedStatus({ type: 'info', msg: 'Fetching...' })
-    try {
-      const kit = new AppKit()
-      const r = await kit.unifiedBalance.getBalances({ sources: { address: account }, networkType: 'testnet', includePending: true })
-      setUnifiedBalances(r); setUnifiedStatus(null)
-    } catch(e) { setUnifiedStatus({ type: 'error', msg: e?.message || 'Failed.' }) }
-    setLoading(false)
-  }
-
-  async function handleSpend() {
-    if (!account || !spendRecipient || !spendAmount) return
-    setLoading(true); setUnifiedStatus({ type: 'info', msg: 'Processing spend...' })
-    try {
-      const adapter = await makeAdapter()
-      const kit = new AppKit()
-      const r = await kit.unifiedBalance.spend({ amount: spendAmount, from: { adapter, allocations: { amount: spendAmount, chain: spendChain } }, to: { adapter, chain: spendTo, recipientAddress: spendRecipient }, token: 'USDC' })
-      setUnifiedStatus({ type: 'success', msg: 'Spend OK! TX: ' + (r?.txHash || r?.transactionHash || '').slice(0,20) + '...' })
-    } catch(e) { setUnifiedStatus({ type: 'error', msg: e?.message || 'Spend failed.' }) }
-    setLoading(false)
-  }
-
-  const TAB_LABELS = { bridge: 'Bridge', unified: 'Unified Balance', lookup: 'Address Lookup', faucet: 'Faucet', about: 'What is Arc?' }
-  const chainOptions = CHAIN_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)
-
-return (
-    <div style={styles.app}>
-      <nav style={styles.nav}>
-        <div style={styles.logo}>
-          <div style={styles.logoIcon}>⬡</div>
-          <span style={styles.logoText}>ArcGate</span>
+  return (
+    <>
+      <style>{css}</style>
+      <div className="roof" />
+      <header className="top">
+        <div className="brand">{APP_NAME}</div>
+        <div className="right">
+          <a href="https://docs.giwa.io/get-started/faucets" target="_blank" rel="noreferrer">GIWA faucet</a>
+          <a href="https://faucet.testnet.chain.robinhood.com" target="_blank" rel="noreferrer">Robinhood faucet</a>
+          {account ? <button className="wal on">{short(account)}</button> : <button className="wal" onClick={connect}>Connect wallet</button>}
         </div>
-        <div style={styles.navRight}>
-          <a href="https://testnet.arcscan.app" target="_blank" rel="noreferrer" style={{ fontSize: "12px", color: "rgba(196,158,71,0.6)", textDecoration: "none", padding: "6px 12px", border: "1px solid rgba(196,158,71,0.2)", borderRadius: "16px" }}>ArcScan ↗</a>
-          {account
-            ? <div style={styles.walletBadge}>{account.slice(0, 6)}...{account.slice(-4)}{walletBalance !== null ? ' | ' + walletBalance + ' USDC' : ''}</div>
-            : <button style={styles.connectNavBtn} onClick={connectWallet}>Connect Wallet</button>
-          }
-        </div>
-      </nav>
+      </header>
 
-      <div style={styles.hero}>
-        <h1 style={styles.heroTitle}>ArcGate</h1>
-        <p style={styles.heroSub}>The all-in-one toolkit for Arc Testnet. Bridge USDC, explore addresses and track on-chain activity.</p>
-      </div>
+      <div className="body">
+        <nav className="nav">
+          <button className={tab === 'bridge' ? 'on' : ''} onClick={() => go('bridge')}>Bridge</button>
+          <button className={tab === 'tokens' ? 'on' : ''} onClick={() => go('tokens')}>My tokens</button>
+          <button className={tab === 'lookup' ? 'on' : ''} onClick={() => go('lookup')}>Address lookup</button>
+          <small>Testnets only. Testnet ETH has no value.</small>
+        </nav>
 
-      <div style={styles.tabs}>
-        {Object.entries(TAB_LABELS).map(([key, label]) => (
-          <button key={key} style={styles.tab(tab === key)} onClick={() => setTab(key)}>{label}</button>
-        ))}
-      </div>
-
-      <div style={styles.main}>
-        <div style={styles.card}>
-
-          {tab === 'bridge' && (
-            <>
-              <div style={styles.cardTitle}>Bridge USDC</div>
-              <div style={styles.cardSub}>Transfer USDC across chains via Circle CCTP protocol</div>
-              <div style={styles.label}>From</div>
-              <select style={styles.select} value={fromChain} onChange={e => { setFromChain(e.target.value); if (e.target.value === toChain) setToChain(e.target.value === 'Arc_Testnet' ? 'Ethereum_Sepolia' : 'Arc_Testnet') }}>
-                {chainOptions}
-              </select>
-              <div style={styles.arrow}><button onClick={() => { const tmp = fromChain; setFromChain(toChain); setToChain(tmp) }} style={{ background: 'none', border: '1px solid rgba(196,158,71,0.3)', borderRadius: '50%', width: '36px', height: '36px', cursor: 'pointer', color: '#c49e47', fontSize: '18px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>↕</button></div>
-              <div style={styles.label}>To</div>
-              <select style={styles.select} value={toChain} onChange={e => setToChain(e.target.value)}>
-                {chainOptions}
-              </select>
-              <div style={styles.label}>Amount (USDC)</div>
-              <input style={styles.input} type="number" placeholder="0.00" value={amount} onChange={e => setAmount(e.target.value)} />
-              <div style={styles.divider} />
-              <div style={styles.infoRow}><span>Token</span><span style={styles.infoVal}>USDC</span></div>
-              <div style={styles.infoRow}><span>Protocol</span><span style={styles.infoVal}>CCTP</span></div>
-              <div style={styles.infoRow}><span>Gas needed</span><span style={styles.infoVal}>On both chains</span></div>
-              <div style={styles.infoRow}><span>Estimated time</span><span style={styles.infoVal}>A few seconds to ~20 min</span></div>
-              <button style={styles.btn(!account || !amount || loading)} onClick={handleBridge} disabled={!account || !amount || loading}>
-                {loading ? 'Working...' : account ? 'Bridge ' + fromChain.replace('_', ' ') + ' → ' + toChain.replace('_', ' ') : 'Connect wallet first'}
-              </button>
-              {bridgeStatus && <div style={styles.statusBox(bridgeStatus.type)}>{bridgeStatus.msg}</div>}
-              {failedBridge && (
-                <button style={{ ...styles.faucetBtn, opacity: loading ? 0.5 : 1 }} disabled={loading} onClick={handleRetryBridge}>
-                  Retry
-                </button>
-              )}
-
-              <div style={styles.divider} />
-              <div style={styles.cardTitle}>Finish a stuck transfer</div>
-              <div style={styles.cardSub}>USDC left the source chain but never arrived? Paste the burn transaction hash from the source chain to complete it.</div>
-              <div style={styles.label}>Source chain</div>
-              <select style={styles.select} value={recoverChain} onChange={e => setRecoverChain(e.target.value)}>
-                {chainOptions}
-              </select>
-              <div style={styles.label}>Burn TX hash</div>
-              <input style={styles.input} placeholder="0x..." value={recoverHash} onChange={e => setRecoverHash(e.target.value)} />
-              <button style={styles.btn(!account || !recoverHash.trim() || loading)} disabled={!account || !recoverHash.trim() || loading} onClick={handleRecover}>
-                {loading ? 'Working...' : account ? 'Complete transfer' : 'Connect wallet first'}
-              </button>
-              {recoverStatus && <div style={styles.statusBox(recoverStatus.type)}>{recoverStatus.msg}</div>}
-            </>
-          )}
-          {tab === 'unified' && (
-            <>
-              <div style={styles.cardTitle}>Unified Balance</div>
-              <div style={styles.cardSub}>Manage USDC via Circle Gateway</div>
-              <div style={{ display: 'flex', gap: '6px', marginBottom: '1.5rem' }}>
-                {['deposit', 'balances', 'spend'].map(t => (
-                  <button key={t} onClick={() => { setUnifiedSubTab(t); setUnifiedStatus(null) }} style={{ flex: 1, padding: '8px', borderRadius: '12px', cursor: 'pointer', fontSize: '12px', fontWeight: '600', border: unifiedSubTab === t ? 'none' : '1px solid rgba(196,158,71,0.25)', background: unifiedSubTab === t ? 'linear-gradient(135deg, #c49e47, #e8c97a)' : 'transparent', color: unifiedSubTab === t ? '#0a0e1a' : 'rgba(196,158,71,0.7)' }}>
-                    {t === 'deposit' ? 'Deposit' : t === 'balances' ? 'Balances' : 'Spend'}
-                  </button>
-                ))}
-              </div>
-              {unifiedSubTab === 'deposit' && (
-                <>
-                  <div style={styles.label}>Source Chain</div>
-                  <select style={styles.select} value={spendChain} onChange={e => setSpendChain(e.target.value)}>
-                    {chainOptions}
-                  </select>
-                  <div style={styles.label}>Amount (USDC)</div>
-                  <input style={styles.input} type="number" placeholder="0.00" value={spendAmount} onChange={e => setSpendAmount(e.target.value)} />
-                  <button style={styles.btn(!account || !spendAmount || loading)} disabled={!account || !spendAmount || loading} onClick={handleDeposit}>
-                    {loading ? 'Depositing...' : account ? 'Deposit to Gateway' : 'Connect wallet first'}
-                  </button>
-                  {unifiedStatus && <div style={styles.statusBox(unifiedStatus.type)}>{unifiedStatus.msg}</div>}
-                </>
-              )}
-              {unifiedSubTab === 'balances' && (
-                <>
-                  <button style={styles.btn(!account || loading)} disabled={!account || loading} onClick={handleGetBalances}>
-                    {loading ? 'Loading...' : account ? 'Get Gateway Balances' : 'Connect wallet first'}
-                  </button>
-                  {unifiedStatus && <div style={styles.statusBox(unifiedStatus.type)}>{unifiedStatus.msg}</div>}
-                  {unifiedBalances && (
-                    <div style={styles.resultBox}>
-                      <div style={{ fontSize: '12px', color: 'rgba(196,158,71,0.8)', fontWeight: '600', marginBottom: '10px', textTransform: 'uppercase' }}>Gateway Balance</div>
-                      <div style={styles.infoRow}><span>Total</span><span style={styles.infoVal}>{unifiedBalances.totalConfirmedBalance} USDC</span></div>
-                      <div style={styles.infoRow}><span>Pending</span><span style={styles.infoVal}>{unifiedBalances.totalPendingBalance} USDC</span></div>
-                      <div style={styles.divider} />
-                      {unifiedBalances.breakdown?.[0]?.breakdown?.filter(b => parseFloat(b.confirmedBalance) > 0 || parseFloat(b.pendingBalance) > 0).map(b => (
-                        <div key={b.chain} style={styles.infoRow}>
-                          <span style={{ fontSize: '12px' }}>{b.chain.replace(/_/g, ' ')}</span>
-                          <span style={styles.infoVal}>{b.confirmedBalance} USDC</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </>
-              )}
-              {unifiedSubTab === 'spend' && (
-                <>
-                  <div style={styles.label}>Source Chain (Gateway)</div>
-                  <select style={styles.select} value={spendChain} onChange={e => setSpendChain(e.target.value)}>
-                    {chainOptions}
-                  </select>
-                  <div style={styles.label}>Destination Chain</div>
-                  <select style={styles.select} value={spendTo} onChange={e => setSpendTo(e.target.value)}>
-                    {chainOptions}
-                  </select>
-                  <div style={styles.label}>Recipient Address</div>
-                  <input style={styles.input} placeholder="0x..." value={spendRecipient} onChange={e => setSpendRecipient(e.target.value)} />
-                  <div style={styles.label}>Amount (USDC)</div>
-                  <input style={styles.input} type="number" placeholder="0.00" value={spendAmount} onChange={e => setSpendAmount(e.target.value)} />
-                  <button style={styles.btn(!account || !spendRecipient || !spendAmount || loading)} disabled={!account || !spendRecipient || !spendAmount || loading} onClick={handleSpend}>
-                    {loading ? 'Processing...' : account ? 'Spend USDC' : 'Connect wallet first'}
-                  </button>
-                  {unifiedStatus && <div style={styles.statusBox(unifiedStatus.type)}>{unifiedStatus.msg}</div>}
-                </>
-              )}
-            </>
-          )}
-
-{tab === 'lookup' && (
-            <>
-              <div style={styles.cardTitle}>Address Lookup</div>
-              <div style={styles.cardSub}>Look up any wallet or contract address</div>
-              <div style={styles.label}>Network</div>
-              <select style={styles.select} value={lookupNetwork} onChange={e => { setLookupNetwork(e.target.value); setLookupResult(null) }}>
-                <option value="arc">Arc Testnet</option>
-                <option value="sepolia">Ethereum Sepolia</option>
-                <option value="base">Base Sepolia</option>
-                <option value="avalanche">Avalanche Fuji</option>
-                <option value="arbitrum">Arbitrum Sepolia</option>
-                <option value="hyperevm">HyperEVM Testnet</option>
-              </select>
-              <div style={styles.label}>Address</div>
-              <input style={styles.input} placeholder="e.g. 0xACD46e5c...FD757107" value={lookupAddress} onChange={e => setLookupAddress(e.target.value)} onKeyDown={e => e.key === 'Enter' && handleLookup()} />
-              <button style={styles.btn(!lookupAddress.trim() || loading)} onClick={handleLookup} disabled={!lookupAddress.trim() || loading}>
-                {loading ? 'Looking up...' : 'Look Up'}
-              </button>
-              {lookupStatus && <div style={styles.statusBox(lookupStatus.type)}>{lookupStatus.msg}</div>}
-              {lookupResult && (
-                <div style={styles.resultBox}>
-              <div style={styles.resultRow}><span style={styles.resultLabel}>Address</span><span style={styles.resultVal}>{lookupResult.address.slice(0,10)}...{lookupResult.address.slice(-8)}</span><button onClick={() => navigator.clipboard.writeText(lookupResult.address)} style={{ background: "none", border: "none", cursor: "pointer", color: "#c49e47", fontSize: "12px", marginLeft: "6px" }}>📋</button></div>
-                  <div style={styles.resultRow}><span style={styles.resultLabel}>Type</span><span style={styles.resultVal}>{lookupResult.type}</span></div>
-                  <div style={styles.resultRow}><span style={styles.resultLabel}>{lookupResult.nativeLabel}</span><span style={styles.resultVal}>{lookupResult.nativeBalance}</span></div>
-                  {lookupResult.tokenBalances.map(t => (
-                    <div key={t.symbol} style={styles.resultRow}><span style={styles.resultLabel}>{t.symbol}</span><span style={styles.resultVal}>{t.balance}</span></div>
-                  ))}
-                  <div style={styles.resultRow}><span style={styles.resultLabel}>TX Count</span><span style={styles.resultVal}>{lookupResult.txCount}</span></div>
-                  {lookupResult.type === 'Contract' && (
-                    <div style={styles.resultRow}><span style={styles.resultLabel}>Bytecode</span><span style={styles.resultVal}>{lookupResult.bytecodeSize}</span></div>
-                  )}
-                  <div style={styles.resultRow}><span style={styles.resultLabel}>Network</span><span style={styles.resultVal}>{lookupResult.network}</span></div>
-                  <a href={lookupResult.explorerUrl} target="_blank" rel="noreferrer" style={{ ...styles.faucetBtn, marginTop: '12px', fontSize: '13px', padding: '10px 16px' }}>
-                    View on Explorer ↗
-                  </a>
-                  {lookupResult.txHistory && lookupResult.txHistory.length > 0 && (
-                    <div style={{ marginTop: '1.5rem' }}>
-                      <div style={{ fontSize: '12px', color: 'rgba(196,158,71,0.8)', fontWeight: '600', letterSpacing: '0.5px', textTransform: 'uppercase', marginBottom: '10px' }}>
-                        Recent Transactions
-                      </div>
-                      {lookupResult.txHistory.map(tx => (
-                        <a key={tx.hash} href={`https://testnet.arcscan.app/tx/${tx.hash}`} target="_blank" rel="noreferrer" style={{ display: 'block', textDecoration: 'none', marginBottom: '8px' }}>
-                          <div style={{ background: 'rgba(255,255,255,0.03)', border: `1px solid ${tx.status === 'ok' ? 'rgba(196,158,71,0.15)' : 'rgba(220,38,38,0.2)'}`, borderRadius: '10px', padding: '10px 12px' }}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                              <span style={{ fontSize: '12px', fontWeight: '600', color: tx.status === 'ok' ? '#e8c97a' : '#f87171' }}>
-                                {tx.status === 'ok' ? '✅' : '❌'} {tx.method || 'Transfer'}
-                              </span>
-                              <span style={{ fontSize: '11px', color: 'rgba(232,224,204,0.4)' }}>
-                                {tx.timestamp ? new Date(tx.timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}
-                              </span>
-                            </div>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'rgba(232,224,204,0.5)' }}>
-                              <span>{tx.isContractCall ? '📄 Contract' : '👤 Wallet'} {tx.toName || (tx.to ? tx.to.slice(0,8) + '...' : '')}</span>
-                              <span style={{ color: '#e8c97a' }}>{tx.value !== '0.0000' ? `${tx.value} USDC` : ''}</span>
-                            </div>
-                          </div>
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </>
-          )}
-{tab === 'faucet' && (
-            <>
-              <div style={styles.cardTitle}>Testnet Faucet</div>
-              <div style={styles.cardSub}>Get free USDC and EURC on Arc Testnet</div>
-              <div style={styles.divider} />
-              <div style={styles.infoRow}><span>Network</span><span style={styles.infoVal}>Arc Testnet</span></div>
-              <div style={styles.infoRow}><span>USDC</span><span style={styles.infoVal}>0x3600...0000</span></div>
-              <div style={styles.infoRow}><span>EURC</span><span style={styles.infoVal}>0x89B5...D72a</span></div>
-              <div style={styles.infoRow}><span>Provider</span><span style={styles.infoVal}>Circle Faucet</span></div>
-              <div style={styles.infoRow}>
-                <span>Explorer</span>
-                <span style={styles.infoVal}><a href="https://testnet.arcscan.app" target="_blank" rel="noreferrer" style={{ color: '#c49e47' }}>testnet.arcscan.app ↗</a></span>
-              </div>
-              <div style={styles.divider} />
-              <p style={{ fontSize: '13px', color: 'rgba(232,224,204,0.5)', lineHeight: '1.6', marginBottom: '1rem' }}>
-                Visit the Circle Faucet to receive free testnet USDC and EURC. Select Arc Testnet and request your tokens.
-              </p>
-              <a href="https://faucet.circle.com" target="_blank" rel="noreferrer" style={styles.faucetBtn}>Open Circle Faucet ↗</a>
-              <a href="https://testnet.arcscan.app" target="_blank" rel="noreferrer" style={{ ...styles.faucetBtn, marginTop: '8px' }}>View on ArcScan ↗</a>
-            </>
-          )}
-{tab === 'about' && (
-            <>
-              <div style={styles.cardTitle}>What is Arc?</div>
-              <div style={styles.cardSub}>A stablecoin-native L1 blockchain built by Circle</div>
-              <div style={styles.divider} />
-              <p style={{ fontSize: '14px', color: 'rgba(232,224,204,0.75)', lineHeight: '1.8', marginBottom: '1.5rem' }}>
-                Arc is an EVM-compatible Layer-1 blockchain purpose-built for onchain finance. It combines predictable fees, deterministic finality, and opt-in privacy to support payments, lending, and FX at scale.
-              </p>
-              {[
-                { icon: '💵', title: 'USDC Native Gas Token', desc: 'Transaction fees are denominated in USDC — no need to hold a volatile token. Target fee is ~$0.01 per transaction.' },
-                { icon: '⚡', title: 'Sub-Second Finality', desc: 'Transactions finalize in under one second with no risk of chain reorganization. Powered by Malachite BFT consensus.' },
-                { icon: '🔒', title: 'Opt-in Privacy', desc: 'Confidential transfers and selective disclosure for regulated use cases, available on demand.' },
-                { icon: '🔧', title: 'EVM Compatible', desc: 'Deploy existing Solidity contracts and use standard Ethereum tooling like Hardhat, Foundry, and Viem without modification.' },
-                { icon: '🌍', title: 'EURC Support', desc: 'EURC is natively supported on Arc for euro-denominated transfers. Both USDC and EURC are available on the Circle Faucet.' },
-              ].map(f => (
-                <div key={f.title} style={{ ...styles.infoCard, marginBottom: '10px' }}>
-                  <div style={{ display: 'flex', gap: '12px', alignItems: 'flex-start' }}>
-                    <span style={{ fontSize: '20px', marginTop: '2px' }}>{f.icon}</span>
-                    <div>
-                      <div style={{ fontSize: '14px', fontWeight: '600', color: '#e8c97a', marginBottom: '4px' }}>{f.title}</div>
-                      <div style={{ fontSize: '13px', color: 'rgba(232,224,204,0.6)', lineHeight: '1.6' }}>{f.desc}</div>
-                    </div>
+        <main className="panel">
+          {tab === 'bridge' && (<>
+            <h2>Bridge ETH</h2>
+            <p className="sub">Move ETH between Ethereum Sepolia and a layer 2, using that network’s own bridge.</p>
+            <label htmlFor="l2">Layer 2</label>
+            <NetSelect id="l2" value={l2k} onChange={setL2k} keys={L2K} />
+            <div className="route" style={{ marginTop: 14 }}>
+              <div><b>{from.n}</b><span>{account ? `${fmt(from.b)} ETH` : '–'}</span></div>
+              <button className="flip" aria-label="Switch direction" onClick={() => setDir(dir === 'in' ? 'out' : 'in')}>⇄</button>
+              <div><b>{to.n}</b><span>{account ? `${fmt(to.b)} ETH` : '–'}</span></div>
+            </div>
+            <label htmlFor="amt">Amount (ETH)</label>
+            <input id="amt" type="number" min="0" placeholder="0.0" value={amount} onChange={(e) => setAmount(e.target.value)} />
+            <button className="btn" disabled={!account || !Number(amount) || busy} onClick={bridge}>
+              {!account ? 'Connect your wallet first' : dir === 'in' ? `Deposit to ${net.name}` : 'Withdraw to Ethereum Sepolia'}
+            </button>
+            <p className="sub" style={{ marginTop: 12 }}>
+              {dir === 'in' ? 'Arrives in a few minutes. You need Sepolia ETH for gas.' : 'Withdrawals wait out a challenge period, often days. You need ETH on both networks for gas.'}
+            </p>
+            <Msg />
+            {wds.length > 0 && (<>
+              <h3>Your withdrawals</h3>
+              {wds.map((w) => (
+                <div className="row" key={w.h}>
+                  <div>
+                    <a href={`${NETS[w.n].exp}/tx/${w.h}`} target="_blank" rel="noreferrer">{short(w.h)}</a> <span>{NETS[w.n].name}</span><br />
+                    {w.n === 'giwa' ? <span>{WS[wst[w.h]] || 'Checking…'}</span> : <span>Claim on Ethereum after the waiting period</span>}
                   </div>
+                  {w.n === 'giwa' && wst[w.h] === 'ready-to-prove' && <button className="btn sm" disabled={busy} onClick={() => prove(w.h)}>Prove</button>}
+                  {w.n === 'giwa' && wst[w.h] === 'ready-to-finalize' && <button className="btn sm" disabled={busy} onClick={() => finalize(w.h)}>Finalize</button>}
+                  {w.n === 'robinhood' && <a href={CLAIM_URL} target="_blank" rel="noreferrer">Claim</a>}
                 </div>
               ))}
-              <div style={styles.divider} />
-              <div style={{ fontSize: '12px', color: 'rgba(196,158,71,0.8)', fontWeight: '600', letterSpacing: '0.5px', textTransform: 'uppercase', marginBottom: '10px' }}>Network Details</div>
-              {[['Consensus','Malachite BFT'],['Execution','EVM'],['Gas Token','USDC'],['Finality','Deterministic, <1s'],['Chain ID','5042002'],['RPC','rpc.testnet.arc.network'],['USDC','0x3600...0000'],['EURC','0x89B5...D72a']].map(([k,v]) => (
-                <div key={k} style={styles.infoRow}><span>{k}</span><span style={styles.infoVal}>{v}</span></div>
+              <button className="btn sm alt" style={{ marginTop: 12 }} onClick={checkAll}>Refresh status</button>
+            </>)}
+          </>)}
+
+          {tab === 'tokens' && (<>
+            <h2>My tokens</h2>
+            <p className="sub">Every token the explorer finds on your address, including ones your wallet doesn’t show.</p>
+            <label htmlFor="tn">Network</label>
+            <NetSelect id="tn" value={tnet} onChange={(v) => { setTnet(v); setTokens([]) }} keys={L2K} />
+            {!account ? <button className="btn" onClick={connect}>Connect wallet</button> : (<>
+              <div className="row" style={{ marginTop: 10 }}><span>ETH</span><b>{fmt(bal[tnet])}</b></div>
+              {shown.map((t) => (
+                <div className="row" key={t.address}>
+                  <div><b style={{ textAlign: 'left' }}>{t.symbol}</b><br /><a href={`${NETS[tnet].exp}/token/${t.address}`} target="_blank" rel="noreferrer">{short(t.address)}</a></div>
+                  <b>{fmt(t.balance, t.decimals)}</b>
+                </div>
               ))}
-              <div style={styles.divider} />
-              <a href="https://docs.arc.network" target="_blank" rel="noreferrer" style={styles.faucetBtn}>Arc Docs ↗</a>
-              <a href="https://circle.com" target="_blank" rel="noreferrer" style={{ ...styles.faucetBtn, marginTop: "8px" }}>Circle.com ↗</a>
-              <a href="https://arc.network" target="_blank" rel="noreferrer" style={{ ...styles.faucetBtn, marginTop: '8px' }}>arc.network ↗</a>
-              <a href="https://arc.network/blog" target="_blank" rel="noreferrer" style={{ ...styles.faucetBtn, marginTop: "8px" }}>Arc Blog ↗</a>
-              <a href="https://testnet.arcscan.app" target="_blank" rel="noreferrer" style={{ ...styles.faucetBtn, marginTop: "8px" }}>ArcScan Explorer ↗</a>
-            </>
-          )}
+              {shown.length === 0 && <p className="sub" style={{ marginTop: 14 }}>No tokens found yet. Get some from the faucet, or add a token by address below.</p>}
+              <button className="btn sm alt" style={{ marginTop: 14 }} onClick={() => run('Refreshing…', async () => { await refresh() })}>Refresh</button>
+              <h3>Add a token by address</h3>
+              <input aria-label="Token contract address" placeholder="0x…" value={addr} onChange={(e) => setAddr(e.target.value.trim())} />
+              <button className="btn" disabled={!addr || busy} onClick={addToken}>Add token</button>
+            </>)}
+            <Msg />
+          </>)}
 
-        </div>
+          {tab === 'lookup' && (<>
+            <h2>Address lookup</h2>
+            <p className="sub">Check any wallet or contract: balance, activity and tokens.</p>
+            <label htmlFor="ln">Network</label>
+            <NetSelect id="ln" value={lnet} onChange={(v) => { setLnet(v); setLres(null) }} keys={Object.keys(NETS)} />
+            <label htmlFor="la">Address</label>
+            <input id="la" placeholder="0x…" value={laddr} onChange={(e) => setLaddr(e.target.value.trim())} onKeyDown={(e) => e.key === 'Enter' && laddr && !busy && lookup()} />
+            <button className="btn" disabled={!laddr || busy} onClick={lookup}>Look up</button>
+            <Msg />
+            {lres && (<div style={{ marginTop: 18 }}>
+              <div className="row"><span>Network</span><b>{lres.n.name}</b></div>
+              <div className="row"><span>Type</span><b>{lres.isC ? `Contract (${lres.size} bytes)` : 'Wallet'}</b></div>
+              <div className="row"><span>ETH</span><b>{fmt(lres.b)}</b></div>
+              <div className="row"><span>Transactions sent</span><b>{lres.count}</b></div>
+              {lres.toks.map((t) => <div className="row" key={t.address}><span>{t.symbol}</span><b>{fmt(t.balance, t.decimals)}</b></div>)}
+              <p style={{ margin: '14px 0 0' }}><a href={`${lres.n.exp}/address/${lres.a}`} target="_blank" rel="noreferrer">Open in explorer</a></p>
+              {lres.txs.length > 0 && (<>
+                <h3>Recent transactions</h3>
+                {lres.txs.map((x) => (
+                  <div className="row" key={x.hash}>
+                    <div><a href={`${lres.n.exp}/tx/${x.hash}`} target="_blank" rel="noreferrer">{short(x.hash)}</a><br /><span>{x.method || 'transfer'}{x.timestamp ? `, ${new Date(x.timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}` : ''}</span></div>
+                    <b style={{ color: x.status === 'error' ? 'var(--bad)' : 'inherit' }}>{x.status === 'error' ? 'Failed' : 'OK'}</b>
+                  </div>
+                ))}
+              </>)}
+            </div>)}
+          </>)}
+        </main>
       </div>
-
-      <div style={{ textAlign: "center", padding: "1.5rem", borderTop: "1px solid rgba(196,158,71,0.1)", fontSize: "12px", color: "rgba(232,224,204,0.3)" }}>
-        Built with ♥ on Arc Testnet | v1.0.0 - Apr 2026 | by cio | <a href="https://x.com/nice012023" target="_blank" rel="noreferrer" style={{ color: "rgba(196,158,71,0.5)", textDecoration: "none" }}>𝕏</a> | <a href="https://github.com/nicee0120/arcgate" target="_blank" rel="noreferrer" style={{ color: "rgba(196,158,71,0.5)", textDecoration: "none" }}>GitHub</a>
-      </div>
-    </div>
+    </>
   )
 }
